@@ -3036,10 +3036,10 @@ def create_gui(theme, logs_in_gui=False):
                     
                     with gr.Row():
                         fastdub_tts_engine = gr.Dropdown(
-                            ["fish_audio", "gemini", "edge_tts", "chatterbox"],
+                            ["fish_audio", "omnivoice", "gemini", "chatterbox", "edge_tts"],
                             value="fish_audio",
                             label="Moteur TTS",
-                            info="Gemini TTS regroupe automatiquement les répliques par lots Multi-Speaker pour préserver votre quota gratuit (multi-clés séparées par virgule supportées)."
+                            info="OmniVoice & Chatterbox tournent en local sur T4. Gemini TTS regroupe par lots Multi-Speaker pour préserver le quota gratuit."
                         )
                         fastdub_voiceless_track = gr.Checkbox(
                             value=True,
@@ -3052,8 +3052,16 @@ def create_gui(theme, logs_in_gui=False):
                             step=0.05,
                             value=1.35,
                             label="Volume des voix doublées",
-                            info="Multiplicateur de volume des voix IA (Fish Audio / Chatterbox) pour ressortir au-dessus de la musique."
+                            info="Multiplicateur de volume des voix IA (OmniVoice / Fish Audio / Chatterbox / Gemini) pour ressortir au-dessus de la musique."
                         )
+
+                    fastdub_gemini_keys = gr.Textbox(
+                        label="🔑 Clés API Gemini (Multi-clés séparées par virgule — optionnel)",
+                        placeholder="AIzaSy..., AIzaSy..., AIzaSy... (laisser vide pour garder les clés Colab)",
+                        value="",
+                        lines=1,
+                        info="Ajoutez plusieurs clés Google AI Studio gratuites séparées par des virgules : FastDub bascule automatiquement d'une clé à l'autre dès qu'une limite est atteinte."
+                    )
 
                     btn_fastdub_render = gr.Button("🎬 4. Générer le Doublage & le Média Final 🚀", variant="primary")
                     fastdub_status_render = gr.Markdown("")
@@ -3064,7 +3072,32 @@ def create_gui(theme, logs_in_gui=False):
                     fastdub_srt_output = gr.File(label="Sous-titres YouTube (.srt officiel)", visible=False)
 
             # Connexion des callbacks FastDub
-            def run_fastdub_transcribe(media_path, asr_model, src_lang, progress=gr.Progress()):
+            def _apply_fastdub_gemini_keys(keys_input):
+                """Injecte et fusionne les clés Gemini saisies dans l'interface (multi-clés séparées par virgule)."""
+                raw = (keys_input or "").strip()
+                if not raw:
+                    return
+                ui_keys = [k.strip() for k in re.split(r'[,;\s]+', raw) if k.strip()]
+                if not ui_keys:
+                    return
+                existing_raw = os.environ.get("GOOGLE_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")
+                existing_keys = [k.strip() for k in re.split(r'[,;\s]+', existing_raw) if k.strip()]
+                merged = []
+                for k in ui_keys + existing_keys:
+                    if k and k not in merged:
+                        merged.append(k)
+                os.environ["GOOGLE_API_KEY"] = ",".join(merged)
+                try:
+                    import soni_translate.tts_providers.gemini_tts as _gtts_mod
+                    for k in ui_keys:
+                        _gtts_mod._DAILY_EXHAUSTED = {c for c in _gtts_mod._DAILY_EXHAUSTED if c[0] != k}
+                        _gtts_mod._COOLDOWN_UNTIL = {c: v for c, v in _gtts_mod._COOLDOWN_UNTIL.items() if c[0] != k}
+                except Exception:
+                    pass
+                logger.info(f"FastDub Gemini Multi-Clés : {len(merged)} clé(s) API active(s) en rotation.")
+
+            def run_fastdub_transcribe(media_path, asr_model, src_lang, gemini_keys="", progress=gr.Progress()):
+                _apply_fastdub_gemini_keys(gemini_keys)
                 if not media_path:
                     raise gr.Error("Veuillez d'abord fournir une vidéo ou un fichier audio.")
                 if isinstance(media_path, list):
@@ -3089,8 +3122,9 @@ def create_gui(theme, logs_in_gui=False):
             def run_fastdub_all_in_one(
                 media_path, asr_model, src_lang, gemini_model, target_lang,
                 spk1_voice, spk2_voice, tts_engine, voiceless_track, voice_volume=1.35,
-                progress=gr.Progress()
+                gemini_keys="", progress=gr.Progress()
             ):
+                _apply_fastdub_gemini_keys(gemini_keys)
                 if not media_path:
                     raise gr.Error("Veuillez d'abord fournir une vidéo ou un fichier audio.")
                 if isinstance(media_path, list):
@@ -3159,7 +3193,8 @@ def create_gui(theme, logs_in_gui=False):
                     stat
                 )
 
-            def run_fastdub_adapt(srt_text, model_name, target_lang, progress=gr.Progress()):
+            def run_fastdub_adapt(srt_text, model_name, target_lang, gemini_keys="", progress=gr.Progress()):
+                _apply_fastdub_gemini_keys(gemini_keys)
                 if not srt_text or not srt_text.strip():
                     raise gr.Error("Le script SRT est vide. Veuillez transcrire une vidéo ou coller un script SRT.")
                 from soni_translate.fastdub import adapt_script_gemini
@@ -3188,7 +3223,8 @@ def create_gui(theme, logs_in_gui=False):
                     f.write(cleaned_srt)
                 return cleaned_srt, gr.update(value=srt_path, visible=True)
 
-            def run_fastdub_translate(fr_script, target_lang, model_name, progress=gr.Progress()):
+            def run_fastdub_translate(fr_script, target_lang, model_name, gemini_keys="", progress=gr.Progress()):
+                _apply_fastdub_gemini_keys(gemini_keys)
                 if not fr_script or not fr_script.strip():
                     raise gr.Error("Le script français de référence est vide. Cliquez d'abord sur 'Adapter en Français' ou saisissez votre texte.")
                 from soni_translate.fastdub import translate_dubbing_script, clean_script_to_pure_srt
@@ -3202,7 +3238,8 @@ def create_gui(theme, logs_in_gui=False):
                     f.write(cleaned_srt)
                 return translated, cleaned_srt, gr.update(value=srt_path, visible=True)
 
-            def run_fastdub_render(media_path, script_text, fr_script_text, clean_script_text, raw_srt_text, spk1_voice, spk2_voice, tts_engine, target_lang, voiceless_track, voice_volume=1.35, progress=gr.Progress()):
+            def run_fastdub_render(media_path, script_text, fr_script_text, clean_script_text, raw_srt_text, spk1_voice, spk2_voice, tts_engine, target_lang, voiceless_track, voice_volume=1.35, gemini_keys="", progress=gr.Progress()):
+                _apply_fastdub_gemini_keys(gemini_keys)
                 if not media_path:
                     raise gr.Error("Fichier vidéo ou audio source manquant.")
                 active_script = (script_text or "").strip()
@@ -3254,7 +3291,8 @@ def create_gui(theme, logs_in_gui=False):
                     fastdub_spk2_voice,
                     fastdub_tts_engine,
                     fastdub_voiceless_track,
-                    fastdub_voice_volume
+                    fastdub_voice_volume,
+                    fastdub_gemini_keys
                 ],
                 outputs=[
                     fastdub_srt_box,
@@ -3269,19 +3307,19 @@ def create_gui(theme, logs_in_gui=False):
 
             btn_fastdub_transcribe.click(
                 fn=run_fastdub_transcribe,
-                inputs=[fastdub_media_input, fastdub_asr_model, fastdub_src_lang],
+                inputs=[fastdub_media_input, fastdub_asr_model, fastdub_src_lang, fastdub_gemini_keys],
                 outputs=[fastdub_srt_box, fastdub_status_asr]
             )
 
             btn_fastdub_adapt_gemini.click(
                 fn=run_fastdub_adapt,
-                inputs=[fastdub_srt_box, fastdub_gemini_model, fastdub_target_lang],
+                inputs=[fastdub_srt_box, fastdub_gemini_model, fastdub_target_lang, fastdub_gemini_keys],
                 outputs=[fastdub_fr_script_box, fastdub_final_script_box]
             )
 
             btn_fastdub_translate_target.click(
                 fn=run_fastdub_translate,
-                inputs=[fastdub_fr_script_box, fastdub_target_lang, fastdub_gemini_model],
+                inputs=[fastdub_fr_script_box, fastdub_target_lang, fastdub_gemini_model, fastdub_gemini_keys],
                 outputs=[fastdub_final_script_box, fastdub_clean_srt_box, file_fastdub_clean_srt]
             )
 
@@ -3304,7 +3342,8 @@ def create_gui(theme, logs_in_gui=False):
                     fastdub_tts_engine,
                     fastdub_target_lang,
                     fastdub_voiceless_track,
-                    fastdub_voice_volume
+                    fastdub_voice_volume,
+                    fastdub_gemini_keys
                 ],
                 outputs=[fastdub_video_output, fastdub_audio_output, fastdub_srt_output, fastdub_status_render]
             )

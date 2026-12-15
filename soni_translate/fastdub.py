@@ -1354,10 +1354,12 @@ def _synthesize_gemini_batches_for_fastdub(
         return pregenerated
 
     gemini_indices = []
-    for idx, diag in enumerate(dialogues):
-        v_ch = speaker2_voice if diag["speaker"] == 2 else speaker1_voice
-        if tts_engine == "gemini" or (v_ch and "gemini" in str(v_ch).lower()):
-            gemini_indices.append(idx)
+    # Si l'utilisateur force un moteur local explicite (omnivoice, chatterbox, edge_tts), ne pas lancer de batch Gemini
+    if tts_engine not in ("omnivoice", "chatterbox", "edge_tts"):
+        for idx, diag in enumerate(dialogues):
+            v_ch = speaker2_voice if diag["speaker"] == 2 else speaker1_voice
+            if tts_engine == "gemini" or (v_ch and "gemini" in str(v_ch).lower()):
+                gemini_indices.append(idx)
 
     if len(gemini_indices) < 4:
         return pregenerated
@@ -1707,15 +1709,17 @@ def render_fastdub_video(
     # Initialisation du TTS Provider
     fish_provider = None
     chatterbox_provider = None
+    omnivoice_provider = None
     gemini_provider = None
 
+    explicit_local_engine = tts_engine in ("omnivoice", "chatterbox", "edge_tts")
     both_speakers_gemini = (
         speaker1_voice and "gemini" in str(speaker1_voice).lower()
         and speaker2_voice and "gemini" in str(speaker2_voice).lower()
     )
     any_speaker_gemini = any("gemini" in str(v).lower() for v in [speaker1_voice, speaker2_voice] if v)
 
-    if tts_engine == "gemini" or any_speaker_gemini:
+    if tts_engine == "gemini" or (not explicit_local_engine and any_speaker_gemini):
         try:
             from soni_translate.tts_providers.gemini_tts import GeminiTTSProvider
             gemini_provider = GeminiTTSProvider()
@@ -1728,14 +1732,26 @@ def render_fastdub_video(
             except Exception as e_gem:
                 logger.error(f"FastDub : Impossible de charger Gemini TTS ({e_gem}).")
 
-    if tts_engine == "fish_audio" and not both_speakers_gemini:
+    if tts_engine == "omnivoice":
+        try:
+            from soni_translate.tts_providers.omnivoice import OmniVoiceProvider
+            omnivoice_provider = OmniVoiceProvider()
+            logger.info("FastDub : Initialisation du provider OmniVoice (clonage haute fidélité compatible T4)...")
+        except ImportError:
+            try:
+                from .tts_providers.omnivoice import OmniVoiceProvider
+                omnivoice_provider = OmniVoiceProvider()
+                logger.info("FastDub : Initialisation du provider OmniVoice (clonage haute fidélité compatible T4)...")
+            except Exception as e_ov:
+                logger.error(f"FastDub : Impossible de charger OmniVoice ({e_ov}).")
+    elif tts_engine == "fish_audio" and not both_speakers_gemini:
         try:
             from soni_translate.tts_providers.fish_audio import FishAudioProvider
             fish_provider = FishAudioProvider()
         except ImportError:
             from soni_translate.tts_providers.fish_audio import FishAudioTTSProvider
             fish_provider = FishAudioTTSProvider()
-    elif tts_engine == "chatterbox" and not both_speakers_gemini:
+    elif tts_engine == "chatterbox":
         try:
             from soni_translate.tts_providers.chatterbox import ChatterBoxProvider
             chatterbox_provider = ChatterBoxProvider()
@@ -1782,7 +1798,9 @@ def render_fastdub_video(
 
         generated_ok = False
         try:
-            is_gemini = (tts_engine == "gemini") or (voice_chosen and "gemini" in str(voice_chosen).lower())
+            is_gemini = (tts_engine == "gemini") or (
+                (not explicit_local_engine) and voice_chosen and "gemini" in str(voice_chosen).lower()
+            )
             if idx in pregenerated_gemini_indices and os.path.exists(out_chunk_path) and os.path.getsize(out_chunk_path) > 1000:
                 generated_ok = True
             elif is_gemini:
@@ -1809,10 +1827,30 @@ def render_fastdub_video(
                     except Exception as e_gem_synth:
                         logger.warning(f"FastDub : Gemini TTS en échec sur réplique {idx+1} ({e_gem_synth}). Basculement sur Edge-TTS...")
 
+            elif tts_engine == "omnivoice" and omnivoice_provider:
+                try:
+                    ov_voice = voice_chosen
+                    if not ov_voice or "neural" in str(ov_voice).lower() or "gemini" in str(ov_voice).lower() or "(" in str(ov_voice):
+                        ov_voice = "ref_femme_fr" if diag["speaker"] == 2 else "ref_homme_fr"
+                    seg_dur = max(0.5, float(diag.get("end", 0.0)) - float(diag.get("start", 0.0)))
+                    logger.info(f"FastDub OmniVoice : Synthèse réplique {idx+1}/{total_diag} ({tts_text[:35]}...) [{ov_voice}]")
+                    omnivoice_provider.generate(
+                        text=tts_text,
+                        voice=ov_voice,
+                        target_lang=clean_target_lang,
+                        output_file=out_chunk_path,
+                        seed=42,
+                        seg_duration=seg_dur
+                    )
+                    if os.path.exists(out_chunk_path) and os.path.getsize(out_chunk_path) > 1000:
+                        generated_ok = True
+                except Exception as e_ov_synth:
+                    logger.warning(f"FastDub : OmniVoice en échec sur réplique {idx+1} ({e_ov_synth}). Basculement de secours sur Edge-TTS...")
+
             elif tts_engine == "chatterbox" and chatterbox_provider:
                 try:
                     cb_voice = voice_chosen
-                    if not cb_voice or "neural" in str(cb_voice).lower() or "(" in str(cb_voice):
+                    if not cb_voice or "neural" in str(cb_voice).lower() or "gemini" in str(cb_voice).lower() or "(" in str(cb_voice):
                         cb_voice = "ref_femme_fr" if diag["speaker"] == 2 else "ref_homme_fr"
                     seg_dur = max(0.5, float(diag.get("end", 0.0)) - float(diag.get("start", 0.0)))
                     logger.info(f"FastDub Chatterbox : Synthèse réplique {idx+1}/{total_diag} ({tts_text[:35]}...) [{cb_voice}]")
