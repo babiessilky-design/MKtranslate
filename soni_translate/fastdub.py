@@ -1261,6 +1261,345 @@ def extract_fastdub_voiceless_track(media_path, work_dir, progress=None):
     return None
 
 
+def _find_quietest_cut_sample(audio_mono, sr, approx_sec, search_radius_sec=0.07):
+    """Trouve l'instant de plus faible énergie acoustique (pause naturelle) autour de approx_sec."""
+    if len(audio_mono) == 0:
+        return 0
+    center = int(round(approx_sec * sr))
+    rad = int(round(search_radius_sec * sr))
+    lo = max(0, center - rad)
+    hi = min(len(audio_mono), center + rad)
+    if hi <= lo + 32:
+        return max(0, min(len(audio_mono), center))
+
+    win = max(64, int(0.015 * sr))
+    step = max(16, win // 3)
+    best_pos = max(0, min(len(audio_mono), center))
+    best_rms = float("inf")
+    for p in range(lo, max(lo + 1, hi - win), step):
+        seg = audio_mono[p:p + win]
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        if rms < best_rms:
+            best_rms = rms
+            best_pos = p + win // 2
+    return best_pos
+
+
+def _match_aligned_words_to_cues(cue_word_lists, raw_words):
+    """
+    Associe séquentiellement les mots alignés par Wav2Vec2 aux répliques d'un lot.
+    Utilise l'indexation exacte 1:1 si les longueurs coïncident, sinon un alignement
+    tolérant par mots normalisés pour ne jamais dériver.
+    """
+    total_space_tokens = sum(len(toks) for toks in cue_word_lists)
+    if len(raw_words) == total_space_tokens and total_space_tokens > 0:
+        result = []
+        offset = 0
+        for toks in cue_word_lists:
+            result.append(raw_words[offset:offset + len(toks)])
+            offset += len(toks)
+        return result
+
+    def _norm(s):
+        return re.sub(r"[^\w]", "", str(s or "").lower())
+
+    result = []
+    w_ptr = 0
+    n_words = len(raw_words)
+
+    for cue_idx, toks in enumerate(cue_word_lists):
+        cue_matched = []
+        remaining_expected = sum(len(t) for t in cue_word_lists[cue_idx + 1:])
+        for tok in toks:
+            exp = _norm(tok)
+            if not exp:
+                continue
+            found_at = None
+            max_look = min(n_words, w_ptr + 5)
+            for k in range(w_ptr, max_look):
+                cand = _norm(raw_words[k].get("word") or raw_words[k].get("text"))
+                if cand == exp or (len(exp) >= 3 and cand and (exp in cand or cand in exp)):
+                    found_at = k
+                    break
+            if found_at is not None:
+                cue_matched.extend(raw_words[w_ptr:found_at + 1])
+                w_ptr = found_at + 1
+            elif w_ptr < n_words and (n_words - w_ptr) > remaining_expected:
+                cue_matched.append(raw_words[w_ptr])
+                w_ptr += 1
+        result.append(cue_matched)
+
+    return result
+
+
+def _synthesize_gemini_batches_for_fastdub(
+    dialogues,
+    speaker1_voice,
+    speaker2_voice,
+    tts_engine,
+    clean_target_lang,
+    chunks_dir,
+    work_dir,
+    gemini_provider,
+    progress=None,
+):
+    """
+    Synthétise les répliques Gemini par lots Multi-Speaker (jusqu'à 38 répliques par appel API)
+    puis découpe chaque audio de lot avec précision milliseconde via Wav2Vec2 forced alignment.
+    Réduit ~550 appels API à ~15 appels seulement (idéal pour les quotas Free Tier Gemini).
+    Retourne l'ensemble des indices de répliques générés avec succès.
+    """
+    pregenerated = set()
+    if not gemini_provider:
+        return pregenerated
+
+    gemini_indices = []
+    for idx, diag in enumerate(dialogues):
+        v_ch = speaker2_voice if diag["speaker"] == 2 else speaker1_voice
+        if tts_engine == "gemini" or (v_ch and "gemini" in str(v_ch).lower()):
+            gemini_indices.append(idx)
+
+    if len(gemini_indices) < 4:
+        return pregenerated
+
+    v1_norm = gemini_provider.normalize_voice(
+        speaker1_voice if speaker1_voice and "gemini" in str(speaker1_voice).lower() else "Puck"
+    )
+    v2_norm = gemini_provider.normalize_voice(
+        speaker2_voice if speaker2_voice and "gemini" in str(speaker2_voice).lower() else "Aoede"
+    )
+    voice_map = {"Speaker 1": v1_norm, "Speaker 2": v2_norm}
+
+    # Construction des lots (max 38 répliques OU 1800 caractères par lot)
+    batches = []
+    cur_batch = []
+    cur_chars = 0
+    for idx in gemini_indices:
+        diag = dialogues[idx]
+        clean_t = re.sub(r'\[[^\]]+\]|\([^\)]+\)', '', str(diag.get("text", ""))).strip()
+        if not clean_t:
+            clean_t = str(diag.get("text", "")).strip()
+        clean_t = re.sub(r'\s+', ' ', clean_t).strip()
+        if not clean_t or not re.search(r'\w', clean_t):
+            continue
+        if clean_t[-1] not in ('.', '!', '?', ':', ';', '…'):
+            clean_t += '.'
+
+        if cur_batch and (len(cur_batch) >= 38 or (cur_chars + len(clean_t) > 1800)):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_chars = 0
+
+        spk_label = "Speaker 2" if diag.get("speaker") == 2 else "Speaker 1"
+        cur_batch.append((idx, spk_label, clean_t))
+        cur_chars += len(clean_t)
+
+    if cur_batch:
+        batches.append(cur_batch)
+
+    if not batches:
+        return pregenerated
+
+    logger.info(
+        f"FastDub Gemini Batch : {len(gemini_indices)} répliques regroupées en {len(batches)} lots Multi-Speaker "
+        f"(au lieu de {len(gemini_indices)} requêtes séparées) [{v1_norm} / {v2_norm}]."
+    )
+
+    # Chargement unique du modèle d'alignement Wav2Vec2 pour découper les lots
+    align_model = None
+    align_metadata = None
+    align_device = "cpu"
+    whisperx_mod = None
+    try:
+        import gc
+        import torch
+        import whisperx
+        from whisperx.alignment import DEFAULT_ALIGN_MODELS_TORCH as DAMT, DEFAULT_ALIGN_MODELS_HF as DAMHF
+        from .language_configuration import EXTRA_ALIGN
+
+        whisperx_mod = whisperx
+        align_lang = clean_target_lang if (clean_target_lang in DAMHF or clean_target_lang in DAMT or clean_target_lang in EXTRA_ALIGN) else "fr"
+        align_device = "cuda" if torch.cuda.is_available() else "cpu"
+        custom_model = None if (align_lang in DAMHF or align_lang in DAMT) else EXTRA_ALIGN.get(align_lang)
+        if custom_model == "":
+            custom_model = None
+        try:
+            align_model, align_metadata = whisperx.load_align_model(
+                language_code=align_lang,
+                device=align_device,
+                model_name=custom_model,
+            )
+        except Exception:
+            align_device = "cpu"
+            align_model, align_metadata = whisperx.load_align_model(
+                language_code=align_lang,
+                device="cpu",
+                model_name=custom_model,
+            )
+        logger.info(f"FastDub Gemini Batch : Modèle d'alignement Wav2Vec2 ({align_lang}) prêt sur '{align_device}'.")
+    except Exception as e_wm:
+        logger.warning(f"FastDub Gemini Batch : Wav2Vec2 indisponible pour le découpage ({e_wm}), bascule en mode réplique par réplique.")
+        return pregenerated
+
+    try:
+        import librosa
+        for b_idx, batch in enumerate(batches):
+            if progress:
+                progress(
+                    0.10 + (0.65 * (b_idx / max(len(batches), 1))),
+                    desc=f"Gemini Batch {b_idx + 1}/{len(batches)} ({len(batch)} répliques)..."
+                )
+
+            batch_wav = os.path.join(work_dir, f"gemini_batch_{b_idx:03d}.wav")
+            turns = [{"speaker": spk, "text": txt} for (_, spk, txt) in batch]
+            ok_gen = gemini_provider.generate_dialogue_batch(
+                turns=turns,
+                voice_map=voice_map,
+                output_file=batch_wav,
+                target_lang=clean_target_lang,
+            )
+            if not ok_gen or not os.path.exists(batch_wav) or os.path.getsize(batch_wav) < 2000:
+                logger.warning(f"FastDub Gemini Batch : Échec API sur lot {b_idx + 1}/{len(batches)}.")
+                continue
+
+            try:
+                audio_np, sr_in = sf.read(batch_wav)
+                if audio_np.ndim > 1:
+                    audio_np = audio_np.mean(axis=1)
+                audio_np = audio_np.astype(np.float32)
+                batch_dur = len(audio_np) / float(sr_in)
+
+                audio_16k = librosa.resample(audio_np, orig_sr=sr_in, target_sr=16000) if sr_in != 16000 else audio_np
+                cue_word_lists = [txt.split() for (_, _, txt) in batch]
+                full_text = " ".join(" ".join(toks) for toks in cue_word_lists)
+
+                aligned = whisperx_mod.align(
+                    [{"start": 0.0, "end": batch_dur, "text": full_text}],
+                    align_model,
+                    align_metadata,
+                    audio_16k,
+                    align_device,
+                    return_char_alignments=False,
+                    print_progress=False,
+                )
+                raw_words = []
+                if aligned.get("segments"):
+                    raw_words = aligned["segments"][0].get("words", [])
+                if not raw_words:
+                    raw_words = aligned.get("word_segments", [])
+
+                matched_per_cue = _match_aligned_words_to_cues(cue_word_lists, raw_words)
+
+                # Extraire les bornes [start_sec, end_sec] de chaque réplique
+                bounds = []
+                for cw in matched_per_cue:
+                    timed = [w for w in cw if "start" in w and "end" in w]
+                    if timed:
+                        bounds.append([float(timed[0]["start"]), float(timed[-1]["end"])])
+                    else:
+                        bounds.append([None, None])
+
+                # Interpoler les éventuelles bornes manquantes (ex: chiffres seuls)
+                for j in range(len(bounds)):
+                    if bounds[j][0] is None:
+                        prev_e = next((bounds[p][1] for p in range(j - 1, -1, -1) if bounds[p][1] is not None), 0.0)
+                        next_s = next((bounds[q][0] for q in range(j + 1, len(bounds)) if bounds[q][0] is not None), batch_dur)
+                        if next_s > prev_e + 0.12:
+                            bounds[j] = [prev_e + 0.02, next_s - 0.02]
+
+                # Affiner les coupures sur les silences acoustiques entre répliques adjacentes
+                cut_starts = []
+                cut_ends = []
+                for j in range(len(bounds)):
+                    bs, be = bounds[j]
+                    if bs is None or be is None or be <= bs:
+                        cut_starts.append(None)
+                        cut_ends.append(None)
+                        continue
+                    if j == 0:
+                        s_samp = max(0, _find_quietest_cut_sample(audio_np, sr_in, max(0.0, bs - 0.04), 0.04))
+                        if s_samp >= int(bs * sr_in):
+                            s_samp = max(0, int((bs - 0.03) * sr_in))
+                    else:
+                        prev_end_sec = bounds[j - 1][1] if bounds[j - 1][1] is not None else bs
+                        mid_sec = 0.5 * (prev_end_sec + bs)
+                        s_samp = _find_quietest_cut_sample(audio_np, sr_in, mid_sec, max(0.04, abs(bs - prev_end_sec) * 0.45))
+
+                    if j == len(bounds) - 1:
+                        e_samp = min(len(audio_np), int((be + 0.08) * sr_in))
+                    else:
+                        next_start_sec = bounds[j + 1][0] if bounds[j + 1][0] is not None else be
+                        mid_sec = 0.5 * (be + next_start_sec)
+                        e_samp = _find_quietest_cut_sample(audio_np, sr_in, mid_sec, max(0.04, abs(next_start_sec - be) * 0.45))
+
+                    cut_starts.append(s_samp)
+                    cut_ends.append(e_samp)
+
+                # Exportation de chaque réplique découpée vers chunks_dir/chunk_XXXX.wav
+                batch_ok_indices = []
+                for j, (orig_idx, _, _) in enumerate(batch):
+                    s_samp = cut_starts[j]
+                    e_samp = cut_ends[j]
+                    if s_samp is None or e_samp is None or e_samp <= s_samp + int(0.10 * sr_in):
+                        continue
+                    clip = audio_np[s_samp:e_samp].copy()
+                    max_v = float(np.max(np.abs(clip))) if len(clip) > 0 else 0.0
+                    if max_v < 0.005:
+                        continue
+
+                    # Mini fondu aux bords (5ms) pour zéro clic acoustique
+                    fade_n = min(len(clip) // 4, int(0.005 * sr_in))
+                    if fade_n > 2:
+                        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                        clip[:fade_n] *= ramp
+                        clip[-fade_n:] *= ramp[::-1]
+
+                    if 0.05 < max_v < 0.70:
+                        clip = clip * min(4.0, 0.85 / max_v)
+
+                    out_chunk = os.path.join(chunks_dir, f"chunk_{orig_idx:04d}.wav")
+                    sf.write(out_chunk, clip, sr_in)
+                    if os.path.exists(out_chunk) and os.path.getsize(out_chunk) > 1000:
+                        batch_ok_indices.append(orig_idx)
+
+                # Garde-fou qualité : si moins de 65% du lot a été découpé proprement, on rejette le lot
+                if len(batch_ok_indices) >= max(1, int(0.65 * len(batch))):
+                    pregenerated.update(batch_ok_indices)
+                    logger.info(
+                        f"FastDub Gemini Batch : Lot {b_idx + 1}/{len(batches)} découpé avec succès "
+                        f"({len(batch_ok_indices)}/{len(batch)} répliques alignées)."
+                    )
+                else:
+                    for bad_idx in batch_ok_indices:
+                        bad_p = os.path.join(chunks_dir, f"chunk_{bad_idx:04d}.wav")
+                        if os.path.exists(bad_p):
+                            try: os.remove(bad_p)
+                            except Exception: pass
+                    logger.warning(
+                        f"FastDub Gemini Batch : Alignement insuffisant sur lot {b_idx + 1} "
+                        f"({len(batch_ok_indices)}/{len(batch)}), bascule unitaire sécurisée pour ce lot."
+                    )
+            except Exception as e_slice:
+                logger.warning(f"FastDub Gemini Batch : Erreur découpage lot {b_idx + 1} ({e_slice}).")
+
+    finally:
+        # Libération immédiate du modèle d'alignement Wav2Vec2
+        try:
+            import gc
+            import torch
+            if align_model is not None:
+                del align_model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                try: torch.cuda.ipc_collect()
+                except Exception: pass
+        except Exception:
+            pass
+
+    return pregenerated
+
+
 def render_fastdub_video(
     media_path,
     script_text,
@@ -1369,26 +1708,14 @@ def render_fastdub_video(
     fish_provider = None
     chatterbox_provider = None
     gemini_provider = None
-    if tts_engine == "fish_audio":
-        try:
-            from soni_translate.tts_providers.fish_audio import FishAudioProvider
-            fish_provider = FishAudioProvider()
-        except ImportError:
-            from soni_translate.tts_providers.fish_audio import FishAudioTTSProvider
-            fish_provider = FishAudioTTSProvider()
-    elif tts_engine == "chatterbox":
-        try:
-            from soni_translate.tts_providers.chatterbox import ChatterBoxProvider
-            chatterbox_provider = ChatterBoxProvider()
-            logger.info("FastDub : Initialisation du provider Chatterbox Multilingual...")
-        except ImportError:
-            try:
-                from .tts_providers.chatterbox import ChatterBoxProvider
-                chatterbox_provider = ChatterBoxProvider()
-                logger.info("FastDub : Initialisation du provider Chatterbox Multilingual...")
-            except Exception as e_cb:
-                logger.error(f"FastDub : Impossible de charger Chatterbox ({e_cb}).")
-    elif tts_engine == "gemini" or any("gemini" in str(v).lower() for v in [speaker1_voice, speaker2_voice]):
+
+    both_speakers_gemini = (
+        speaker1_voice and "gemini" in str(speaker1_voice).lower()
+        and speaker2_voice and "gemini" in str(speaker2_voice).lower()
+    )
+    any_speaker_gemini = any("gemini" in str(v).lower() for v in [speaker1_voice, speaker2_voice] if v)
+
+    if tts_engine == "gemini" or any_speaker_gemini:
         try:
             from soni_translate.tts_providers.gemini_tts import GeminiTTSProvider
             gemini_provider = GeminiTTSProvider()
@@ -1400,6 +1727,41 @@ def render_fastdub_video(
                 logger.info("FastDub : Initialisation du provider Gemini TTS...")
             except Exception as e_gem:
                 logger.error(f"FastDub : Impossible de charger Gemini TTS ({e_gem}).")
+
+    if tts_engine == "fish_audio" and not both_speakers_gemini:
+        try:
+            from soni_translate.tts_providers.fish_audio import FishAudioProvider
+            fish_provider = FishAudioProvider()
+        except ImportError:
+            from soni_translate.tts_providers.fish_audio import FishAudioTTSProvider
+            fish_provider = FishAudioTTSProvider()
+    elif tts_engine == "chatterbox" and not both_speakers_gemini:
+        try:
+            from soni_translate.tts_providers.chatterbox import ChatterBoxProvider
+            chatterbox_provider = ChatterBoxProvider()
+            logger.info("FastDub : Initialisation du provider Chatterbox Multilingual...")
+        except ImportError:
+            try:
+                from .tts_providers.chatterbox import ChatterBoxProvider
+                chatterbox_provider = ChatterBoxProvider()
+                logger.info("FastDub : Initialisation du provider Chatterbox Multilingual...")
+            except Exception as e_cb:
+                logger.error(f"FastDub : Impossible de charger Chatterbox ({e_cb}).")
+
+    # Synthèse groupée Multi-Speaker Gemini (économie maximale du quota Free Tier)
+    pregenerated_gemini_indices = set()
+    if gemini_provider is not None:
+        pregenerated_gemini_indices = _synthesize_gemini_batches_for_fastdub(
+            dialogues=dialogues,
+            speaker1_voice=speaker1_voice,
+            speaker2_voice=speaker2_voice,
+            tts_engine=tts_engine,
+            clean_target_lang=clean_target_lang,
+            chunks_dir=chunks_dir,
+            work_dir=work_dir,
+            gemini_provider=gemini_provider,
+            progress=progress,
+        )
 
     total_diag = len(dialogues)
     last_speaker_end_sample = {}
@@ -1420,9 +1782,10 @@ def render_fastdub_video(
 
         generated_ok = False
         try:
-            # Branche Gemini TTS (sélection explicite du moteur ou de la voix)
             is_gemini = (tts_engine == "gemini") or (voice_chosen and "gemini" in str(voice_chosen).lower())
-            if is_gemini:
+            if idx in pregenerated_gemini_indices and os.path.exists(out_chunk_path) and os.path.getsize(out_chunk_path) > 1000:
+                generated_ok = True
+            elif is_gemini:
                 if not gemini_provider:
                     try:
                         from soni_translate.tts_providers.gemini_tts import GeminiTTSProvider
@@ -1432,7 +1795,7 @@ def render_fastdub_video(
                 if gemini_provider:
                     try:
                         gem_v = voice_chosen
-                        if not gem_v or "neural" in str(gem_v).lower() or not "gemini" in str(gem_v).lower():
+                        if not gem_v or "neural" in str(gem_v).lower() or "gemini" not in str(gem_v).lower():
                             gem_v = "Gemini/Aoede" if diag["speaker"] == 2 else "Gemini/Puck"
                         logger.info(f"FastDub Gemini TTS : Synthèse réplique {idx+1}/{total_diag} ({tts_text[:35]}...) [{gem_v}]")
                         res_gem = gemini_provider.generate(
@@ -1465,7 +1828,7 @@ def render_fastdub_video(
                 except Exception as e_chatt:
                     logger.warning(f"FastDub : Chatterbox en échec sur réplique {idx+1} ({e_chatt}). Basculement de secours sur Edge-TTS...")
 
-            elif tts_engine == "fish_audio" and fish_provider:
+            elif (not generated_ok) and tts_engine == "fish_audio" and fish_provider:
                 try:
                     res_fish = fish_provider.generate(
                         text=tts_text,
@@ -1639,7 +2002,7 @@ def render_fastdub_video(
             "ffmpeg", "-y",
             "-i", media_path,
             "-i", dubbed_vocals_wav,
-            "-filter_complex", f"[0:a]volume=0.15[bg];[bg][1:a]volume={vol_voc}[voc];[bg][voc]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+            "-filter_complex", f"[0:a]volume=0.15[bg];[1:a]volume={vol_voc}[voc];[bg][voc]amix=inputs=2:duration=first:dropout_transition=2[aout]",
             "-map", "[aout]",
             "-ac", "2", "-ar", "44100",
             mixed_audio_wav
@@ -1651,7 +2014,7 @@ def render_fastdub_video(
             cmd_boost = [
                 "ffmpeg", "-y",
                 "-i", dubbed_vocals_wav,
-                "-filter:a", f"volume={vol_voc}",
+                "-filter:a", f"volume={vol_voc},alimiter=limit=0.95",
                 "-ac", "2", "-ar", "44100",
                 mixed_audio_wav
             ]

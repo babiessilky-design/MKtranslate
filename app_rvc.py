@@ -2790,10 +2790,10 @@ def create_gui(theme, logs_in_gui=False):
                                 interactive=True
                             )
                             gemini_tts_model_gui = gr.Dropdown(
-                                choices=["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts", "gemini-2.0-flash"],
+                                choices=["gemini-2.5-flash-preview-tts", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-pro-preview-tts"],
                                 value="gemini-2.5-flash-preview-tts",
                                 label="Gemini TTS Model Variant",
-                                info="Variante du modèle Google Gemini TTS (2.5 Flash Preview recommandé).",
+                                info="Variante du modèle Google Gemini TTS (2.5 Flash Preview recommandé pour Free Tier).",
                                 interactive=True
                             )
                             custom_cloning_engine_gui = gr.Dropdown(
@@ -3039,7 +3039,7 @@ def create_gui(theme, logs_in_gui=False):
                             ["fish_audio", "gemini", "edge_tts", "chatterbox"],
                             value="fish_audio",
                             label="Moteur TTS",
-                            info="Moteur de synthèse : Fish Audio (clonage FP16 local), Gemini TTS (Google Cloud audio), Edge-TTS ou Chatterbox."
+                            info="Gemini TTS regroupe automatiquement les répliques par lots Multi-Speaker pour préserver votre quota gratuit (multi-clés séparées par virgule supportées)."
                         )
                         fastdub_voiceless_track = gr.Checkbox(
                             value=True,
