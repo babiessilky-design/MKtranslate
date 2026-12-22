@@ -1868,9 +1868,13 @@ def render_fastdub_video(
 
             elif (not generated_ok) and tts_engine == "fish_audio" and fish_provider:
                 try:
+                    fish_voice = voice_chosen
+                    if not fish_voice or "neural" in str(fish_voice).lower() or "gemini" in str(fish_voice).lower() or "(" in str(fish_voice):
+                        fish_voice = "ref_femme_fr" if diag["speaker"] == 2 else "ref_homme_fr"
+                    fish_tts_text = str(diag.get("full_tts_text") or tts_text).strip()
                     res_fish = fish_provider.generate(
-                        text=tts_text,
-                        voice=voice_chosen,
+                        text=fish_tts_text,
+                        voice=fish_voice,
                         target_lang=clean_target_lang,
                         output_file=out_chunk_path
                     )

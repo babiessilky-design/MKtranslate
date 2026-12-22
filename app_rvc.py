@@ -2800,7 +2800,7 @@ def create_gui(theme, logs_in_gui=False):
                                 choices=["OmniVoice", "Fish Audio S2-Pro (FP16)", "ChatterBox Multilingual", "F5-TTS"],
                                 value="OmniVoice",
                                 label="Custom Cloning Engine",
-                                info="Sélectionnez le moteur à utiliser pour cloner les voix commençant par 'Custom/' (OmniVoice par défaut).",
+                                info="Moteur de clonage pour 'Custom/'. Avec une clé FISH_API_KEY, Fish Audio utilise automatiquement S3-Pro Free API sinon S2-Pro local.",
                                 interactive=True
                             )
                             
@@ -3055,13 +3055,21 @@ def create_gui(theme, logs_in_gui=False):
                             info="Multiplicateur de volume des voix IA (OmniVoice / Fish Audio / Chatterbox / Gemini) pour ressortir au-dessus de la musique."
                         )
 
-                    fastdub_gemini_keys = gr.Textbox(
-                        label="🔑 Clés API Gemini (Multi-clés séparées par virgule — optionnel)",
-                        placeholder="AIzaSy..., AIzaSy..., AIzaSy... (laisser vide pour garder les clés Colab)",
-                        value="",
-                        lines=1,
-                        info="Ajoutez plusieurs clés Google AI Studio gratuites séparées par des virgules : FastDub bascule automatiquement d'une clé à l'autre dès qu'une limite est atteinte."
-                    )
+                    with gr.Row():
+                        fastdub_gemini_keys = gr.Textbox(
+                            label="🔑 Clés API Gemini (Multi-clés séparées par virgule — optionnel)",
+                            placeholder="AIzaSy..., AIzaSy... (vide = clés Colab)",
+                            value="",
+                            lines=1,
+                            info="Plusieurs clés Google AI Studio séparées par virgules pour rotation automatique."
+                        )
+                        fastdub_fish_api_key = gr.Textbox(
+                            label="🐟 Clé API Fish Audio (Active S3-Pro Free API — optionnel)",
+                            placeholder="Collez votre clé Fish Audio (vide = S2-Pro local)",
+                            value="",
+                            lines=1,
+                            info="Si renseignée : utilise directement Fish Audio S3-Pro Free via API. Si vide : utilise S2-Pro en local."
+                        )
 
                     btn_fastdub_render = gr.Button("🎬 4. Générer le Doublage & le Média Final 🚀", variant="primary")
                     fastdub_status_render = gr.Markdown("")
@@ -3096,6 +3104,22 @@ def create_gui(theme, logs_in_gui=False):
                     pass
                 logger.info(f"FastDub Gemini Multi-Clés : {len(merged)} clé(s) API active(s) en rotation.")
 
+            def _apply_fastdub_fish_key(fish_key_input):
+                """Injecte dynamiquement la clé API Fish Audio (active S3-Pro Free API)."""
+                raw = (fish_key_input or "").strip()
+                if not raw:
+                    return
+                ui_keys = [k.strip() for k in re.split(r'[,;\s]+', raw) if k.strip()]
+                if not ui_keys:
+                    return
+                os.environ["FISH_API_KEY"] = ",".join(ui_keys)
+                try:
+                    import soni_translate.tts_providers.fish_audio as _fa_mod
+                    _fa_mod._FISH_DEAD_CLOUD_COMBOS = {c for c in _fa_mod._FISH_DEAD_CLOUD_COMBOS if c[0] not in ui_keys}
+                except Exception:
+                    pass
+                logger.info(f"FastDub Fish Audio : Clé API active ({len(ui_keys)} clé(s)) -> Passage sur S3-Pro Free API !")
+
             def run_fastdub_transcribe(media_path, asr_model, src_lang, gemini_keys="", progress=gr.Progress()):
                 _apply_fastdub_gemini_keys(gemini_keys)
                 if not media_path:
@@ -3122,9 +3146,10 @@ def create_gui(theme, logs_in_gui=False):
             def run_fastdub_all_in_one(
                 media_path, asr_model, src_lang, gemini_model, target_lang,
                 spk1_voice, spk2_voice, tts_engine, voiceless_track, voice_volume=1.35,
-                gemini_keys="", progress=gr.Progress()
+                gemini_keys="", fish_api_key_ui="", progress=gr.Progress()
             ):
                 _apply_fastdub_gemini_keys(gemini_keys)
+                _apply_fastdub_fish_key(fish_api_key_ui)
                 if not media_path:
                     raise gr.Error("Veuillez d'abord fournir une vidéo ou un fichier audio.")
                 if isinstance(media_path, list):
@@ -3238,8 +3263,9 @@ def create_gui(theme, logs_in_gui=False):
                     f.write(cleaned_srt)
                 return translated, cleaned_srt, gr.update(value=srt_path, visible=True)
 
-            def run_fastdub_render(media_path, script_text, fr_script_text, clean_script_text, raw_srt_text, spk1_voice, spk2_voice, tts_engine, target_lang, voiceless_track, voice_volume=1.35, gemini_keys="", progress=gr.Progress()):
+            def run_fastdub_render(media_path, script_text, fr_script_text, clean_script_text, raw_srt_text, spk1_voice, spk2_voice, tts_engine, target_lang, voiceless_track, voice_volume=1.35, gemini_keys="", fish_api_key_ui="", progress=gr.Progress()):
                 _apply_fastdub_gemini_keys(gemini_keys)
+                _apply_fastdub_fish_key(fish_api_key_ui)
                 if not media_path:
                     raise gr.Error("Fichier vidéo ou audio source manquant.")
                 active_script = (script_text or "").strip()
@@ -3292,7 +3318,8 @@ def create_gui(theme, logs_in_gui=False):
                     fastdub_tts_engine,
                     fastdub_voiceless_track,
                     fastdub_voice_volume,
-                    fastdub_gemini_keys
+                    fastdub_gemini_keys,
+                    fastdub_fish_api_key
                 ],
                 outputs=[
                     fastdub_srt_box,
@@ -3343,7 +3370,8 @@ def create_gui(theme, logs_in_gui=False):
                     fastdub_target_lang,
                     fastdub_voiceless_track,
                     fastdub_voice_volume,
-                    fastdub_gemini_keys
+                    fastdub_gemini_keys,
+                    fastdub_fish_api_key
                 ],
                 outputs=[fastdub_video_output, fastdub_audio_output, fastdub_srt_output, fastdub_status_render]
             )

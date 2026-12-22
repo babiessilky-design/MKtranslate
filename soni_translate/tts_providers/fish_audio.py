@@ -1,4 +1,6 @@
 import os
+import re
+import time
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["FISH_MAX_SEQ_LEN"] = os.environ.get("FISH_MAX_SEQ_LEN", "4096")
 import sys
@@ -22,6 +24,8 @@ FISH_AUDIO_MODEL_CACHE = None
 FISH_AUDIO_DECODE_FN = None
 FISH_AUDIO_DECODER_CACHE = None
 FISH_AUDIO_PROMPT_CACHE = {}
+FISH_REF_BYTES_CACHE = {}
+_FISH_DEAD_CLOUD_COMBOS = set()  # (api_key, model_name) invalides / solde épuisé
 
 
 def load_direct_codec(codec_checkpoint_path, device, precision=torch.float16):
@@ -308,20 +312,189 @@ class FishAudioProvider(BaseTTSProvider):
 
         return ref_audio, ref_text, ref_txt_path
 
-    def _generate_via_sdk(self, text, ref_audio, output_file):
-        """Génération ultra-rapide via le SDK officiel Fish Audio (si FISH_API_KEY renseignée)."""
-        from fishaudio import FishAudio
-        from fishaudio.utils import save
-        
-        client = FishAudio(api_key=self.api_key)
-        self.logger.info("Fish Audio : Synthèse via Cloud API (s2-pro)...")
-        audio_stream = client.tts.convert(
-            text=text,
-            model="s2-pro",
-            format="wav"
-        )
-        save(audio_stream, output_file)
-        return True
+    def _get_api_keys(self):
+        """Récupère dynamiquement une ou plusieurs clés API Fish Audio (séparées par virgule)."""
+        keys = []
+        for var_name in ["FISH_API_KEY", "fish_api_key"]:
+            raw = os.getenv(var_name) or ""
+            for part in re.split(r'[,;\s\n]+', raw):
+                k = part.strip()
+                if k and k not in keys:
+                    keys.append(k)
+        self.api_key = keys[0] if keys else ""
+        return keys
+
+    def _get_ref_audio_bytes(self, ref_audio):
+        """Lit et met en cache les octets du fichier audio de référence."""
+        if not ref_audio or not os.path.exists(ref_audio):
+            return None
+        if ref_audio in FISH_REF_BYTES_CACHE:
+            return FISH_REF_BYTES_CACHE[ref_audio]
+        try:
+            with open(ref_audio, "rb") as f:
+                data = f.read()
+            if data:
+                FISH_REF_BYTES_CACHE[ref_audio] = data
+            return data
+        except Exception as e:
+            self.logger.debug(f"Impossible de lire le fichier de référence Fish Audio ({e})")
+            return None
+
+    def _generate_via_cloud_api(self, text, ref_audio, ref_text, output_file, reference_id=None, lang_id=None):
+        """
+        Génération via l'API Cloud officielle Fish Audio en priorité sur 's3-pro-free'
+        (puis 's3-pro' et 's2-pro'), avec clonage vocal instantané sur l'audio de référence.
+        """
+        keys = self._get_api_keys()
+        if not keys:
+            return False
+
+        preferred_model = os.getenv("FISH_API_MODEL", "").strip()
+        models_to_try = []
+        if preferred_model:
+            models_to_try.append(preferred_model)
+        for m in ["s3-pro-free", "s3-pro", "s2-pro"]:
+            if m not in models_to_try:
+                models_to_try.append(m)
+
+        ref_bytes = None if reference_id else self._get_ref_audio_bytes(ref_audio)
+        os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+
+        import requests
+        import base64
+        try:
+            import ormsgpack
+        except ImportError:
+            ormsgpack = None
+
+        cloud_url = os.getenv("FISH_CLOUD_API_URL", "https://api.fish.audio/v1/tts")
+
+        for key in keys:
+            for model_name in models_to_try:
+                if (key, model_name) in _FISH_DEAD_CLOUD_COMBOS:
+                    continue
+
+                # 1. Tentative REST directe (compatible S3-Pro-Free & toutes versions SDK)
+                max_retries = 3
+                skip_to_sdk = False
+                for attempt in range(max_retries):
+                    try:
+                        payload = {
+                            "text": text,
+                            "format": "wav",
+                            "normalize": True,
+                            "latency": "balanced",
+                        }
+                        if reference_id:
+                            payload["reference_id"] = reference_id
+                        elif ref_bytes:
+                            if ormsgpack is not None:
+                                payload["references"] = [{"audio": ref_bytes, "text": ref_text or ""}]
+                            else:
+                                payload["references"] = [{
+                                    "audio": base64.b64encode(ref_bytes).decode("utf-8"),
+                                    "text": ref_text or ""
+                                }]
+
+                        headers = {
+                            "Authorization": f"Bearer {key}",
+                            "model": model_name,
+                        }
+
+                        if ormsgpack is not None:
+                            headers["Content-Type"] = "application/msgpack"
+                            body = ormsgpack.packb(payload)
+                            resp = requests.post(cloud_url, data=body, headers=headers, timeout=60)
+                        else:
+                            headers["Content-Type"] = "application/json"
+                            resp = requests.post(cloud_url, json=payload, headers=headers, timeout=60)
+
+                        if resp.status_code == 200 and resp.content and len(resp.content) > 500:
+                            with open(output_file, "wb") as f:
+                                f.write(resp.content)
+                            self.logger.info(f"Fish Audio Cloud API ({model_name}) : Audio généré avec succès.")
+                            return True
+
+                        err_txt = resp.text[:250] if resp.text else f"HTTP {resp.status_code}"
+                        if resp.status_code in (401, 403):
+                            self.logger.warning(f"Fish Audio API : Clé invalide/refusée ({resp.status_code}: {err_txt}).")
+                            for m in models_to_try:
+                                _FISH_DEAD_CLOUD_COMBOS.add((key, m))
+                            break
+                        elif resp.status_code == 402:
+                            self.logger.warning(f"Fish Audio API ({model_name}) : Crédit requis (402), essai modèle suivant...")
+                            _FISH_DEAD_CLOUD_COMBOS.add((key, model_name))
+                            break
+                        elif resp.status_code == 404:
+                            self.logger.warning(f"Fish Audio API ({model_name}) : Modèle introuvable (404), essai modèle suivant...")
+                            _FISH_DEAD_CLOUD_COMBOS.add((key, model_name))
+                            break
+                        elif resp.status_code == 429:
+                            retry_after = resp.headers.get("Retry-After")
+                            try:
+                                wait_s = float(retry_after) if retry_after else (2.5 * (attempt + 1))
+                            except Exception:
+                                wait_s = 3.0 * (attempt + 1)
+                            wait_s = min(max(wait_s, 1.5), 25.0)
+                            self.logger.warning(
+                                f"Fish Audio API ({model_name}) : Limite de requêtes/concurrence (429), "
+                                f"attente {wait_s:.1f}s ({attempt + 1}/{max_retries})..."
+                            )
+                            time.sleep(wait_s)
+                            continue
+                        elif resp.status_code >= 500:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        else:
+                            self.logger.warning(f"Fish Audio REST ({model_name}) HTTP {resp.status_code}: {err_txt}")
+                            skip_to_sdk = True
+                            break
+                    except Exception as e_rest:
+                        self.logger.debug(f"Fish Audio REST ({model_name}) exception: {e_rest}")
+                        skip_to_sdk = True
+                        break
+
+                if (key, model_name) in _FISH_DEAD_CLOUD_COMBOS:
+                    continue
+
+                # 2. Secours via le SDK officiel fish-audio-sdk si REST a échoué sur transport/format
+                if skip_to_sdk:
+                    try:
+                        from fishaudio import FishAudio
+                        from fishaudio.utils import save
+
+                        client = FishAudio(api_key=key)
+                        kwargs_sdk = {
+                            "text": text,
+                            "model": model_name,
+                            "format": "wav",
+                            "latency": "balanced",
+                        }
+                        if reference_id:
+                            kwargs_sdk["reference_id"] = reference_id
+                        elif ref_bytes:
+                            try:
+                                from fishaudio.types import ReferenceAudio
+                                kwargs_sdk["references"] = [ReferenceAudio(audio=ref_bytes, text=ref_text or "")]
+                            except Exception:
+                                pass
+
+                        self.logger.info(f"Fish Audio SDK : Synthèse via Cloud API ({model_name})...")
+                        audio_stream = client.tts.convert(**kwargs_sdk)
+                        save(audio_stream, output_file)
+                        if os.path.exists(output_file) and os.path.getsize(output_file) > 500:
+                            return True
+                    except Exception as e_sdk:
+                        s_sdk = str(e_sdk).lower()
+                        self.logger.warning(f"Fish Audio SDK ({model_name}) erreur ({e_sdk}).")
+                        if "402" in s_sdk or "balance" in s_sdk or "insufficient" in s_sdk:
+                            _FISH_DEAD_CLOUD_COMBOS.add((key, model_name))
+                        elif "401" in s_sdk or "403" in s_sdk or "unauthorized" in s_sdk:
+                            for m in models_to_try:
+                                _FISH_DEAD_CLOUD_COMBOS.add((key, m))
+                            break
+
+        return False
 
     def _generate_via_http_server(self, text, ref_audio, ref_text, output_file):
         """Génération via le serveur API local Fish Audio (tools/api_server.py)."""
@@ -371,10 +544,14 @@ class FishAudioProvider(BaseTTSProvider):
             self.logger.debug(f"Vérification sample rate Fish Audio: {e}")
 
     def generate(self, text, voice, target_lang, output_file, **kwargs):
-        """Synthèse vocale Fish Audio S2-Pro en précision FP16."""
-        # Résolution du nom de voix
-        voice_name = voice.split("/")[-1] if "/" in voice else voice
-        ref_audio, ref_text, ref_txt_path = self.find_reference_materials(voice_name)
+        """Synthèse vocale Fish Audio : S3-Pro Free Cloud API si FISH_API_KEY est présente, sinon S2-Pro local FP16."""
+        # Résolution du nom de voix (supporte aussi un reference_id Fish Audio hexadécimal 32 car.)
+        voice_name = voice.split("/")[-1].strip() if "/" in voice else str(voice).strip()
+        is_remote_ref_id = bool(re.fullmatch(r'[0-9a-fA-F]{32}', voice_name))
+        if is_remote_ref_id:
+            ref_audio, ref_text, ref_txt_path = None, None, None
+        else:
+            ref_audio, ref_text, ref_txt_path = self.find_reference_materials(voice_name)
         lang_id = self.get_language_id(target_lang)
 
         # Seed déterministe pour stabilité absolue du timbre vocal
@@ -385,7 +562,7 @@ class FishAudioProvider(BaseTTSProvider):
         np.random.seed(seed)
 
         clean_text = text.strip()
-        sample_rate = 44100  # Fréquence haute-fidélité native Fish Audio S2-Pro
+        sample_rate = 44100  # Fréquence haute-fidélité native Fish Audio
 
         # Micro-silence si texte vide ou composé uniquement de ponctuations
         if not any(c.isalnum() for c in clean_text):
@@ -398,14 +575,28 @@ class FishAudioProvider(BaseTTSProvider):
         if clean_text[-1] not in ('.', '!', '?', ':', ';', '…'):
             clean_text += '.'
 
-        # 1. Priorité A : Clé API Fish Audio Cloud (si configurée)
-        if self.api_key:
+        # 1. Priorité A : Clé API Fish Audio Cloud (S3-Pro Free par défaut dès qu'une clé est présente)
+        api_keys = self._get_api_keys()
+        if api_keys:
             try:
-                if self._generate_via_sdk(clean_text, ref_audio, output_file):
+                if self._generate_via_cloud_api(
+                    clean_text,
+                    ref_audio,
+                    ref_text,
+                    output_file,
+                    reference_id=(voice_name if is_remote_ref_id else None),
+                    lang_id=lang_id,
+                ):
                     self._ensure_sample_rate_44k(output_file)
                     return True
-            except Exception as e_sdk:
-                self.logger.warning(f"Fish Audio SDK API error ({e_sdk}), basculement sur le moteur local...")
+            except Exception as e_cloud:
+                self.logger.warning(f"Fish Audio Cloud API error ({e_cloud}).")
+
+            # Si une clé API est fournie mais a échoué, ne pas télécharger 8 Go de poids S2-Pro locaux si absents
+            local_codec_exists = os.path.exists(os.path.join(self.local_dir, "codec.pth"))
+            if not local_codec_exists and os.getenv("FISH_ALLOW_LOCAL_FALLBACK", "0") != "1":
+                self.logger.warning("Fish Audio : API Cloud en échec et modèle S2-Pro local non installé.")
+                return False
 
         # 2. Priorité B : Serveur API local si actif (ex: sur port 8080)
         try:
@@ -415,7 +606,10 @@ class FishAudioProvider(BaseTTSProvider):
         except Exception:
             pass
 
-        # 3. Priorité C : Pipeline local direct en FP16
+        # 3. Priorité C : Pipeline local direct S2-Pro en FP16 (quand aucune clé API n'est configurée)
+        if not ref_audio:
+            self.logger.error(f"Fish Audio S2-Pro local : Impossible d'utiliser un ID distant ({voice_name}) sans clé API.")
+            return False
         try:
             model, decoder, decode_one_token = self.load_local_model()
             if model is not None and decoder is not None:
